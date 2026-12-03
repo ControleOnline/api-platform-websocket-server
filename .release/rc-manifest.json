@@ -1,0 +1,20 @@
+{
+  "version": "1.0.5",
+  "rc": 1,
+  "branch": "rc/1.0.5-rc.1",
+  "baseMaster": "0f6076eb0d681869dc52a8702e2a1c47bbb771b4",
+  "baseTag": "v1.0.4",
+  "tasks": [
+    1761
+  ],
+  "taskRepository": "ControleOnline/app-community",
+  "frozen": true,
+  "repositories": {
+    "ControleOnline/api-platform-websocket-server": "b80d157dca3de3b14be7e14a23fd7d6a9a6ff7c0"
+  },
+  "sources": {
+    "versão de produção v1.0.4": "8d36d6525019e8eb2a0f4d739f5535a0c5192e4b",
+    "staging": "d9d78a8377948f27a60bbdcc14eef82025e76e75",
+    "dev": "8d36d6525019e8eb2a0f4d739f5535a0c5192e4b"
+  }
+}
