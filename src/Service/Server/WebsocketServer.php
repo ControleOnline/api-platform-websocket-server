@@ -3,6 +3,7 @@
 namespace ControleOnline\Service\Server;
 
 use ControleOnline\Entity\Integration;
+use ControleOnline\Service\DatabaseSwitchService;
 use ControleOnline\Service\IntegrationService;
 use ControleOnline\Service\Client\WebsocketClient;
 use ControleOnline\Service\LoggerService;
@@ -18,13 +19,20 @@ class WebsocketServer
 
     private static array $clients = [];
     private static array $pending = [];
+    /** deviceId => tenant hostname the device belongs to ('' = the server's own tenant) */
+    private static array $clientDomains = [];
+    /** connId => tenant hostname taken from the handshake Origin */
+    private static array $pendingDomains = [];
+    /** hostnames that are not a tenant (switch failed), served by the server's own tenant */
+    private static array $unknownDomains = [];
 
     public function __construct(
         private WebsocketMessage $websocketMessage,
         private WebsocketClient $websocketClient,
         private IntegrationService $integrationService,
         private LoggerService $loggerService,
-        private ?EntityManagerInterface $entityManager = null
+        private ?EntityManagerInterface $entityManager = null,
+        private ?DatabaseSwitchService $databaseSwitchService = null,
     ) {
         self::$logger = $loggerService->getLogger('websocket');
     }
@@ -59,6 +67,7 @@ class WebsocketServer
                     $conn->write($response);
                     $handshakeDone = true;
                     self::$pending[$connId] = $conn;
+                    self::$pendingDomains[$connId] = self::hostFromOrigin($headers['origin'] ?? '');
                     $pos = strpos($buffer, "\r\n\r\n") + 4;
                     $remaining = substr($buffer, $pos);
                     $buffer = '';
@@ -85,6 +94,17 @@ class WebsocketServer
         });
 
         $this->consumeMessages($loop);
+
+        // Like tenant:messenger:consume: leave after a deploy so the central cron starts the new code
+        // within a minute (clients reconnect on their own) (api-platform-websocket-server#11).
+        $deployStamp = self::deployStamp();
+        $loop->addPeriodicTimer(30, function () use ($loop, $deployStamp) {
+            if (self::deployStamp() !== $deployStamp) {
+                self::$logger->info('Nova versao instalada: servidor WebSocket encerrando para o cron reiniciar.');
+                $loop->stop();
+            }
+        });
+
         $loop->run();
     }
 
@@ -152,7 +172,12 @@ class WebsocketServer
             }
 
             self::$clients[$deviceId] = $conn;
-            unset(self::$pending[$connId]);
+            // Each device lives in its tenant database: the identify message may name the tenant hostname,
+            // otherwise the browser's Origin does (api-platform-websocket-server#11).
+            $domain = self::hostFromOrigin((string) ($identifyPayload['domain'] ?? ''))
+                ?: (self::$pendingDomains[$connId] ?? '');
+            self::$clientDomains[$deviceId] = $domain;
+            unset(self::$pending[$connId], self::$pendingDomains[$connId]);
 
             $conn->write(self::encodeWebSocketFrame(json_encode([
                 'status' => 'identified',
@@ -171,16 +196,16 @@ class WebsocketServer
     private function cleanupConnection(ConnectionInterface $conn): void
     {
         $connId = spl_object_id($conn);
-        unset(self::$pending[$connId]);
+        unset(self::$pending[$connId], self::$pendingDomains[$connId]);
 
         $deviceId = array_search($conn, self::$clients, true);
-        if ($deviceId !== false) unset(self::$clients[$deviceId]);
+        if ($deviceId !== false) unset(self::$clients[$deviceId], self::$clientDomains[$deviceId]);
     }
 
     private function removeClient(ConnectionInterface $client, ?string $deviceId): void
     {
         if ($deviceId && isset(self::$clients[$deviceId])) {
-            unset(self::$clients[$deviceId]);
+            unset(self::$clients[$deviceId], self::$clientDomains[$deviceId]);
         }
     }
 
@@ -189,10 +214,18 @@ class WebsocketServer
         $loop->addPeriodicTimer(1, function () {
             try {
                 if (!self::$clients) return;
-                $devices = array_keys(self::$clients);
-                $integrations = $this->integrationService->getWebsocketOpen($devices);
-                foreach ($integrations as $integration) {
-                    $this->sendToClient($integration);
+                // The open "Websocket" rows live in each tenant database: poll every tenant that has a
+                // connected device, not only the server's own one (api-platform-websocket-server#11).
+                $byDomain = [];
+                foreach (array_keys(self::$clients) as $deviceId) {
+                    $domain = (string) (self::$clientDomains[$deviceId] ?? '');
+                    if ($domain !== '' && isset(self::$unknownDomains[$domain])) {
+                        $domain = '';
+                    }
+                    $byDomain[$domain][] = (string) $deviceId;
+                }
+                foreach ($byDomain as $domain => $devices) {
+                    $this->pollTenant((string) $domain, $devices);
                 }
             } finally {
                 // The TCP socket remains open, but the tenant DB connection
@@ -211,6 +244,80 @@ class WebsocketServer
                 }
             }
         });
+    }
+
+    private function pollTenant(string $domain, array $devices): void
+    {
+        $ownDomain = trim((string) ($_ENV['APP_DOMAIN'] ?? ''));
+        $target = $domain !== '' ? $domain : $ownDomain;
+        $switched = false;
+
+        try {
+            if ($this->databaseSwitchService && $target !== '' && $this->isMultiTenancy()) {
+                try {
+                    $this->databaseSwitchService->switchDatabaseByDomain($target);
+                    $switched = $target !== $ownDomain;
+                } catch (\Throwable $e) {
+                    if ($domain === '') {
+                        throw $e;
+                    }
+                    self::$unknownDomains[$domain] = true;
+                    self::$logger->info("Dominio {$domain} nao e um tenant: dispositivos atendidos pelo tenant do servidor");
+
+                    return;
+                }
+            }
+
+            foreach ($this->integrationService->getWebsocketOpen($devices) as $integration) {
+                $this->sendToClient($integration);
+            }
+        } catch (\Throwable $e) {
+            self::$logger->error("Falha ao consultar websocket do tenant {$target}: " . $e->getMessage());
+        } finally {
+            if ($this->entityManager) {
+                $this->entityManager->clear();
+            }
+            if ($switched && $ownDomain !== '') {
+                try {
+                    $this->databaseSwitchService->switchDatabaseByDomain($ownDomain);
+                } catch (\Throwable) {
+                }
+            }
+        }
+    }
+
+    /** Changes on every composer install/update of the API (vendor/composer/installed.json). */
+    public static function deployStamp(?string $vendorDir = null): ?string
+    {
+        $file = ($vendorDir ?? dirname(__DIR__, 5)) . '/composer/installed.json';
+        clearstatcache(true, $file);
+        if (!is_file($file)) {
+            return null;
+        }
+
+        return filemtime($file) . ':' . filesize($file);
+    }
+
+    private function isMultiTenancy(): bool
+    {
+        $value = $_ENV['MULTI_TENANCY'] ?? $_SERVER['MULTI_TENANCY'] ?? getenv('MULTI_TENANCY');
+
+        return $value !== false && $value !== null && $value !== '' && $value !== '0' && strtolower((string) $value) !== 'false';
+    }
+
+    private static function hostFromOrigin(string $origin): string
+    {
+        $origin = trim($origin);
+        if ($origin === '') {
+            return '';
+        }
+        $host = parse_url(str_contains($origin, '://') ? $origin : 'https://' . $origin, PHP_URL_HOST);
+        $port = parse_url(str_contains($origin, '://') ? $origin : 'https://' . $origin, PHP_URL_PORT);
+        if (!is_string($host) || $host === '') {
+            return '';
+        }
+
+        return strtolower($host) . ($host === 'localhost' && $port ? ':' . $port : '');
     }
 
     private function sendToClient(Integration $integration): void
