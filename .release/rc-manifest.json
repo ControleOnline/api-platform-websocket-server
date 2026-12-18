@@ -1,13 +1,15 @@
 {
-  "version": "1.0.2",
-  "rc": 2,
-  "branch": "rc/1.0.2-rc.2",
-  "baseMaster": "d7d481542dae6e3ae92bdcb321afcfa821bf93a7",
+  "version": "1.0.6",
+  "rc": 1,
+  "branch": "rc/1.0.6-rc.1",
+  "baseMaster": "4eb0b8e382c2de5bb7cf48f15da8167fb25446b3",
+  "baseTag": "v1.0.5",
   "tasks": [
-    167
+    11
   ],
+  "taskRepository": "ControleOnline/api-platform-websocket-server",
+  "frozen": true,
   "repositories": {
-    "ControleOnline/api-platform-websocket-server": "97260253dd441f920cf40533dc113d4c4e498b23"
-  },
-  "frozen": true
+    "ControleOnline/api-platform-websocket-server": "4a137f409f4eb87ac0796733ab85cff02925ebc4"
+  }
 }
