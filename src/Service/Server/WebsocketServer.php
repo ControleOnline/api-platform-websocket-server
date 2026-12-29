@@ -183,6 +183,8 @@ class WebsocketServer
                 'status' => 'identified',
                 'device' => $deviceId
             ]), 0x1));
+            // Which devices still use this server, before it is retired (api-community#1023).
+            $this->logDevice('identify', $deviceId, $domain);
             return;
         }
 
@@ -199,14 +201,30 @@ class WebsocketServer
         unset(self::$pending[$connId], self::$pendingDomains[$connId]);
 
         $deviceId = array_search($conn, self::$clients, true);
-        if ($deviceId !== false) unset(self::$clients[$deviceId], self::$clientDomains[$deviceId]);
+        if ($deviceId !== false) $this->forgetDevice((string) $deviceId);
     }
 
     private function removeClient(ConnectionInterface $client, ?string $deviceId): void
     {
         if ($deviceId && isset(self::$clients[$deviceId])) {
-            unset(self::$clients[$deviceId], self::$clientDomains[$deviceId]);
+            $this->forgetDevice($deviceId);
         }
+    }
+
+    private function forgetDevice(string $deviceId): void
+    {
+        $domain = (string) (self::$clientDomains[$deviceId] ?? '');
+        unset(self::$clients[$deviceId], self::$clientDomains[$deviceId]);
+        $this->logDevice('disconnect', $deviceId, $domain);
+    }
+
+    private function logDevice(string $event, string $deviceId, string $domain): void
+    {
+        // json_encode: the device id comes from the client and must not break the line.
+        self::$logger->info("WebSocket {$event}: " . json_encode(
+            ['device' => $deviceId, 'domain' => $domain, 'connected' => count(self::$clients)],
+            JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE
+        ));
     }
 
     private function consumeMessages($loop): void
